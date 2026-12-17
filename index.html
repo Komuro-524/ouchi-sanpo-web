@@ -43,6 +43,7 @@ label.chk{display:inline-flex;align-items:center;gap:8px}
 .meter{height:14px;background:var(--line);border-radius:7px;position:relative;overflow:hidden}
 .meter i{position:absolute;top:0;bottom:0;left:0;background:var(--leaf);border-radius:7px;transition:width .15s}
 .meter.r i{background:var(--kaki)}
+.meter b{position:absolute;top:0;bottom:0;width:2px;background:var(--ink);opacity:.7}
 .bal{height:14px;background:var(--line);border-radius:7px;position:relative}
 .bal::after{content:"";position:absolute;left:50%;top:-3px;bottom:-3px;width:2px;background:var(--sub)}
 .bal i{position:absolute;top:2px;width:10px;height:10px;border-radius:50%;background:var(--kaki);transform:translateX(-50%);transition:left .2s}
@@ -100,8 +101,8 @@ small{color:var(--sub)}
     </div>
     <div class="rows">
       <div class="row"><b>テンポ</b><div class="meter"><i id="mTempo"></i></div><span class="v" id="vTempo">0</span></div>
-      <div class="row"><b>足上げ 左</b><div class="meter"><i id="mLiftL"></i></div><span class="v" id="vLiftL">0</span></div>
-      <div class="row"><b>足上げ 右</b><div class="meter r"><i id="mLiftR"></i></div><span class="v" id="vLiftR">0</span></div>
+      <div class="row"><b>足上げ 左</b><div class="meter"><i id="mLiftL"></i><b class="th"></b></div><span class="v" id="vLiftL">0</span></div>
+      <div class="row"><b>足上げ 右</b><div class="meter r"><i id="mLiftR"></i><b class="th"></b></div><span class="v" id="vLiftR">0</span></div>
       <div class="row"><b>腕振り 左</b><div class="meter"><i id="mArmL"></i></div><span class="v" id="vArmL">0</span></div>
       <div class="row"><b>腕振り 右</b><div class="meter r"><i id="mArmR"></i></div><span class="v" id="vArmR">0</span></div>
       <div class="row"><b>左右 歩数</b><div class="bal"><i id="bSteps" style="left:50%"></i></div><span class="v" id="vbSteps">0</span></div>
@@ -109,7 +110,7 @@ small{color:var(--sub)}
       <div class="row"><b>左右 腕振り</b><div class="bal"><i id="bArm" style="left:50%"></i></div><span class="v" id="vbArm">0</span></div>
       <div class="legend"><span>← 右が大きい</span><span>均等</span><span>左が大きい →</span></div>
     </div>
-    <small>足上げ・腕振りは胴の長さに対する割合（足上げは直近20歩の平均、テンポは歩/分）。左右は体験者本人の左右です。<br><span id="calib">ならし中: 最初の10歩で本人に合わせて調整します</span> ・ <span id="fps">0 fps</span></small>
+    <small>足上げのバーは今の足の高さ、縦線は1歩と数えるしきい値です（バーが縦線を超えて戻ると1歩）。数字は直近20歩の平均。足上げ・腕振りは胴の長さに対する割合、テンポは歩/分。左右は体験者本人の左右です。<br><span id="calib">ならし中: 最初の10歩で本人に合わせて調整します</span> ・ <span id="fps">0 fps</span> ・ v0.5</small>
   </div>
 </div>
 
@@ -130,14 +131,14 @@ small{color:var(--sub)}
 
 <script>
 /* ==== StepDetector (stepper/step_detector.py と同じ計算) ==== */
-const KP={LS:5,RS:6,LW:9,RW:10,LH:11,RH:12,LK:13,RK:14};
-const DEFAULTS={confMin:0.4,smooth:0.5,liftUp:0.10,liftDown:0.04,minStepInterval:0.20,stopAfter:2.0,tempoWindow:6,
-  armWindow:1.5,armRaiseHold:0.6,baselineAlpha:0.01,calibSteps:10,calibUp:0.45,calibDown:0.20};
+const KP={LS:5,RS:6,LW:9,RW:10,LH:11,RH:12,LK:13,RK:14,LA:15,RA:16};
+const DEFAULTS={confMin:0.4,smoothTau:0.05,liftUp:0.06,liftDown:0.025,minStepInterval:0.20,maxUpTime:1.5,stopAfter:2.0,tempoWindow:6,
+  armWindow:1.5,armRaiseHold:0.6,baselineAlpha:0.01,calibSteps:10,calibUp:0.45,calibDown:0.20,liftMin:0.035};
 class StepDetector{
   constructor(cfg){this.cfg0={...DEFAULTS,...(cfg||{})};this.reset();}
   reset(){
     this.cfg={...this.cfg0};this.kp=null;this.events=[];this.stepTimes=[];this.calibrated=false;this.calibPeaks=[];
-    const leg=()=>({baseline:null,up:false,peak:0,last:-1e9,count:0,lifts:[]});
+    const leg=()=>({base:{},up:false,peak:0,last:-1e9,count:0,lifts:[],now:null});this.lastT=null;
     this.legs={L:leg(),R:leg()};this.wrist={L:[],R:[]};this.raiseSince={L:null,R:null};this.raiseFired={L:false,R:false};
   }
   pt(i){const k=this.kp[i];return k[2]>=this.cfg.confMin?k:null;}
@@ -147,19 +148,26 @@ class StepDetector{
     this.events=[];
     if(!kps)return this.state(t,false,null);
     if(!this.kp)this.kp=kps.map(k=>k.slice());
-    else{const a=this.cfg.smooth;kps.forEach((k,i)=>{const o=this.kp[i];if(k[2]>=this.cfg.confMin){o[0]=a*k[0]+(1-a)*o[0];o[1]=a*k[1]+(1-a)*o[1];}o[2]=k[2];});}
+    else{const dt=this.lastT===null?0.033:Math.max(t-this.lastT,0.001),a=1-Math.exp(-dt/this.cfg.smoothTau);kps.forEach((k,i)=>{const o=this.kp[i];if(k[2]>=this.cfg.confMin){o[0]=a*k[0]+(1-a)*o[0];o[1]=a*k[1]+(1-a)*o[1];}o[2]=k[2];});}
+    this.lastT=t;
     const T=this.torso();if(!T)return this.state(t,true,null);
-    this.leg('L',KP.LK,T,t);this.leg('R',KP.RK,T,t);
+    this.leg('L',[KP.LK,KP.LA],T,t);this.leg('R',[KP.RK,KP.RA],T,t);
     this.arm('L',KP.LS,KP.LW,T,t);this.arm('R',KP.RS,KP.RW,T,t);
     return this.state(t,true,T);
   }
-  leg(side,knee,T,t){
-    const c=this.cfg,g=this.legs[side],k=this.pt(knee);if(!k)return;
-    if(g.baseline===null){g.baseline=k[1];return;}
-    let lift=(g.baseline-k[1])/T;
-    if(!g.up&&Math.abs(lift)<c.liftDown)g.baseline+=c.baselineAlpha*(k[1]-g.baseline);
-    if(lift<-c.liftDown){g.baseline=k[1];lift=0;}
-    if(!g.up){if(lift>c.liftUp){g.up=true;g.peak=lift;}}
+  // 膝と足首のそれぞれについて「立っている時の高さ」からの上がり量を測り、大きい方を使う。
+  // 膝を前に上げる足踏みは膝で、かかとを後ろに上げる足踏みは足首でよく見える。座っていて足首が隠れても膝で数えられる。
+  leg(side,pts,T,t){
+    const c=this.cfg,g=this.legs[side];let lift=null;
+    for(const i of pts){const p=this.pt(i);if(!p)continue;
+      if(g.base[i]===undefined){g.base[i]=p[1];continue;}
+      let l=(g.base[i]-p[1])/T;
+      if(!g.up&&Math.abs(l)<c.liftDown)g.base[i]+=c.baselineAlpha*(p[1]-g.base[i]);
+      if(l<-c.liftDown){g.base[i]+=0.3*(p[1]-g.base[i]);l=(g.base[i]-p[1])/T;} // ぶれ1回で基準が飛ばないよう寄せるだけ
+      lift=lift===null?l:Math.max(lift,l);}
+    g.now=lift;if(lift===null)return;
+    if(!g.up){if(lift>c.liftUp){g.up=true;g.peak=lift;g.upSince=t;}}
+    else if(t-g.upSince>c.maxUpTime){g.up=false;for(const i of pts){const p=this.pt(i);if(p)g.base[i]=p[1];}} // 上がったまま長すぎ＝基準ずれ。数えずに取り直す
     else{g.peak=Math.max(g.peak,lift);
       if(lift<c.liftDown){g.up=false;if(t-g.last>=c.minStepInterval)this.onStep(side,g.peak,t);}}
   }
@@ -169,7 +177,7 @@ class StepDetector{
     this.events.push({type:'step',side,lift:+peak.toFixed(3)});
     if(!this.calibrated){this.calibPeaks.push(peak);
       if(this.calibPeaks.length>=c.calibSteps){const m=median(this.calibPeaks);
-        c.liftUp=clamp(m*c.calibUp,0.05,0.25);c.liftDown=clamp(m*c.calibDown,0.02,c.liftUp*0.6);this.calibrated=true;
+        c.liftUp=clamp(m*c.calibUp,c.liftMin,0.25);c.liftDown=clamp(m*c.calibDown,0.015,c.liftUp*0.6);this.calibrated=true;
         this.events.push({type:'calibrated',lift_up:+c.liftUp.toFixed(3),lift_down:+c.liftDown.toFixed(3),median_peak:+m.toFixed(3)});}}
   }
   arm(side,sh,wr,T,t){
@@ -189,13 +197,12 @@ class StepDetector{
   state(t,person,T){
     const L=this.legs.L,R=this.legs.R,last=Math.max(L.last,R.last),moving=person&&(t-last)<this.cfg.stopAfter;
     const now={L:null,R:null};
-    if(person&&T&&this.kp)for(const[s,k]of[['L',KP.LK],['R',KP.RK]]){const p=this.pt(k),g=this.legs[s];
-      if(p&&g.baseline!==null)now[s]=+Math.max((g.baseline-p[1])/T,0).toFixed(3);}
+    if(person&&T)for(const s of['L','R']){const v=this.legs[s].now;if(v!==null)now[s]=+Math.max(v,0).toFixed(3);}
     const mean=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0,lL=mean(L.lifts),lR=mean(R.lifts),sL=this.swing('L'),sR=this.swing('R');
     const bal=(a,b)=>(a+b)>0?+((a-b)/(a+b)).toFixed(3):0,r=v=>+v.toFixed(3);
     return {t:r(t),person:!!person,calibrated:this.calibrated,steps:L.count+R.count,steps_L:L.count,steps_R:R.count,moving:!!moving,
       tempo_spm:+this.tempo(t).toFixed(1),lift_now_L:now.L,lift_now_R:now.R,lift_avg_L:r(lL),lift_avg_R:r(lR),
-      arm_swing_L:r(sL),arm_swing_R:r(sR),balance_steps:bal(L.count,R.count),balance_lift:bal(lL,lR),balance_arm:bal(sL,sR),events:this.events};
+      arm_swing_L:r(sL),arm_swing_R:r(sR),lift_up:r(this.cfg.liftUp),balance_steps:bal(L.count,R.count),balance_lift:bal(lL,lR),balance_arm:bal(sL,sR),events:this.events};
   }
 }
 function median(a){const s=[...a].sort((x,y)=>x-y),n=s.length;return n%2?s[(n-1)/2]:(s[n/2-1]+s[n/2])/2;}
@@ -256,13 +263,15 @@ function loadScript(src){return new Promise((ok,ng)=>{const s=document.createEle
 
 async function loadYolo(file){
   say('YOLOモデルを読み込み中…');
-  if(!window.ort)await loadScript(`https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VER}/dist/ort.min.js`);
+  if(!window.ort)await loadScript(`https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VER}/dist/ort.webgpu.min.js`);
   ort.env.wasm.wasmPaths=`https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VER}/dist/`;
-  ort.env.wasm.numThreads=1;
-  const sess=await ort.InferenceSession.create(new Uint8Array(await file.arrayBuffer()),{executionProviders:['wasm']});
+  ort.env.wasm.numThreads=self.crossOriginIsolated?Math.min(4,navigator.hardwareConcurrency||1):1;
+  const buf=new Uint8Array(await file.arrayBuffer());let sess,ep='wasm';
+  if(navigator.gpu){try{sess=await ort.InferenceSession.create(buf,{executionProviders:['webgpu']});ep='webgpu';}catch(e){console.warn('WebGPU不可',e);}}
+  if(!sess)sess=await ort.InferenceSession.create(buf,{executionProviders:['wasm']});
   const S=640,c=document.createElement('canvas');c.width=c.height=S;const cx=c.getContext('2d',{willReadFrequently:true});
   const input=new Float32Array(3*S*S);
-  return {name:'YOLO '+file.name,async detect(v){
+  return {name:`YOLO ${file.name} (${ep==='webgpu'?'GPU':'CPU'})`,async detect(v){
     const W=v.videoWidth,H=v.videoHeight,sc=Math.min(S/W,S/H),nw=W*sc,nh=H*sc,px=(S-nw)/2,py=(S-nh)/2;
     cx.fillStyle='rgb(114,114,114)';cx.fillRect(0,0,S,S);cx.drawImage(v,px,py,nw,nh);
     const d=cx.getImageData(0,0,S,S).data;
@@ -303,8 +312,9 @@ function show(s){
   const st=$('state');st.textContent=!s.person?'人が見えません':s.moving?'歩いています':'止まっています';st.className='state '+(s.moving?'on':'off');
   const liftL=s.lift_now_L??0,liftR=s.lift_now_R??0;
   $('mTempo').style.width=pct(s.tempo_spm,140);$('vTempo').textContent=s.tempo_spm.toFixed(0);
-  $('mLiftL').style.width=pct(Math.max(liftL,0),0.6);$('vLiftL').textContent=s.lift_avg_L.toFixed(2);
-  $('mLiftR').style.width=pct(Math.max(liftR,0),0.6);$('vLiftR').textContent=s.lift_avg_R.toFixed(2);
+  for(const th of document.querySelectorAll('.th'))th.style.left=pct(s.lift_up,0.3);
+  $('mLiftL').style.width=pct(Math.max(liftL,0),0.3);$('vLiftL').textContent=s.lift_avg_L.toFixed(2);
+  $('mLiftR').style.width=pct(Math.max(liftR,0),0.3);$('vLiftR').textContent=s.lift_avg_R.toFixed(2);
   $('mArmL').style.width=pct(s.arm_swing_L,0.6);$('vArmL').textContent=s.arm_swing_L.toFixed(2);
   $('mArmR').style.width=pct(s.arm_swing_R,0.6);$('vArmR').textContent=s.arm_swing_R.toFixed(2);
   for(const[k,v]of[['Steps',s.balance_steps],['Lift',s.balance_lift],['Arm',s.balance_arm]]){$('b'+k).style.left=(50+v*50)+'%';$('vb'+k).textContent=v.toFixed(2);}
