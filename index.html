@@ -85,6 +85,8 @@ small{color:var(--sub)}
   <button id="reset" title="次の人に交代するとき">リセット</button>
   <label class="chk"><input type="checkbox" id="showVideo"> 映像も表示</label>
   <label class="chk"><input type="checkbox" id="mirror" checked> 鏡のように表示</label>
+  <label class="chk" title="黒い床・暗い部屋で足元が見えにくいとき"><input type="checkbox" id="enhance"> 暗い所を明るく</label>
+  <label class="chk" id="expBox" hidden title="カメラが対応しているときだけ表示">明るさ <input type="range" id="exp" min="0" max="1" step="0.01" value="0.5" style="width:110px"></label>
 </div>
 
 <p class="phone" id="phoneTip">スマホは2〜3m離れた台に立てかけ、全身が入るようにしてください。<b>縦向き</b>だと全身が入りやすいです。</p>
@@ -110,7 +112,7 @@ small{color:var(--sub)}
       <div class="row"><b>左右 腕振り</b><div class="bal"><i id="bArm" style="left:50%"></i></div><span class="v" id="vbArm">0</span></div>
       <div class="legend"><span>← 右が大きい</span><span>均等</span><span>左が大きい →</span></div>
     </div>
-    <small>足上げのバーは今の足の高さ、縦線は1歩と数えるしきい値です（バーが縦線を超えて戻ると1歩）。数字は直近20歩の平均。足上げ・腕振りは胴の長さに対する割合、テンポは歩/分。左右は体験者本人の左右です。<br><span id="calib">ならし中: 最初の10歩で本人に合わせて調整します</span> ・ <span id="fps">0 fps</span> ・ v0.5</small>
+    <small>足上げのバーは今の足の高さ、縦線は1歩と数えるしきい値です（バーが縦線を超えて戻ると1歩）。数字は直近20歩の平均。足上げ・腕振りは胴の長さに対する割合、テンポは歩/分。左右は体験者本人の左右です。<br><span id="calib">ならし中: 最初の10歩で本人に合わせて調整します</span> ・ <span id="fps">0 fps</span> ・ v0.6</small>
   </div>
 </div>
 
@@ -245,6 +247,7 @@ async function openCam(id){
   cv.width=video.videoWidth;cv.height=video.videoHeight;
   cv.parentElement.style.aspectRatio=`${video.videoWidth}/${video.videoHeight}`;
   await listCams();
+  await setupExposure();
 }
 
 async function loadMediaPipe(kind){
@@ -254,9 +257,9 @@ async function loadMediaPipe(kind){
   const url=`https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_${kind}/float16/1/pose_landmarker_${kind}.task`;
   const opt=d=>({baseOptions:{modelAssetPath:url,delegate:d},runningMode:'VIDEO',numPoses:1});
   let lm;try{lm=await PoseLandmarker.createFromOptions(fs,opt('GPU'));}catch(e){lm=await PoseLandmarker.createFromOptions(fs,opt('CPU'));}
-  return {name:`MediaPipe ${kind}`,detect(v,ts){
+  return {name:`MediaPipe ${kind}`,detect(v,ts,W,H){
     const r=lm.detectForVideo(v,ts);const p=r.landmarks?.[0];if(!p)return null;
-    const W=v.videoWidth,H=v.videoHeight;return MP2COCO.map(i=>[p[i].x*W,p[i].y*H,p[i].visibility??1]);}};
+    return MP2COCO.map(i=>[p[i].x*W,p[i].y*H,p[i].visibility??1]);}};
 }
 
 function loadScript(src){return new Promise((ok,ng)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=()=>ng(new Error('読み込み失敗: '+src));document.head.append(s);});}
@@ -271,8 +274,8 @@ async function loadYolo(file){
   if(!sess)sess=await ort.InferenceSession.create(buf,{executionProviders:['wasm']});
   const S=640,c=document.createElement('canvas');c.width=c.height=S;const cx=c.getContext('2d',{willReadFrequently:true});
   const input=new Float32Array(3*S*S);
-  return {name:`YOLO ${file.name} (${ep==='webgpu'?'GPU':'CPU'})`,async detect(v){
-    const W=v.videoWidth,H=v.videoHeight,sc=Math.min(S/W,S/H),nw=W*sc,nh=H*sc,px=(S-nw)/2,py=(S-nh)/2;
+  return {name:`YOLO ${file.name} (${ep==='webgpu'?'GPU':'CPU'})`,async detect(v,ts,W,H){
+    const sc=Math.min(S/W,S/H),nw=W*sc,nh=H*sc,px=(S-nw)/2,py=(S-nh)/2;
     cx.fillStyle='rgb(114,114,114)';cx.fillRect(0,0,S,S);cx.drawImage(v,px,py,nw,nh);
     const d=cx.getImageData(0,0,S,S).data;
     for(let i=0,n=S*S;i<n;i++){input[i]=d[4*i]/255;input[n+i]=d[4*i+1]/255;input[2*n+i]=d[4*i+2]/255;}
@@ -295,7 +298,7 @@ function draw(kp){
   const W=cv.width,H=cv.height,mir=$('mirror').checked;
   ctx.save();ctx.fillStyle='#0c1118';ctx.fillRect(0,0,W,H);
   if(mir){ctx.translate(W,0);ctx.scale(-1,1);}
-  if($('showVideo').checked)ctx.drawImage(video,0,0,W,H);
+  if($('showVideo').checked)ctx.drawImage($('enhance').checked?pre:video,0,0,W,H);
   if(kp){const lw=Math.max(3,W/180),cm=det.cfg.confMin;
     ctx.lineCap='round';
     for(const[a,b]of BONES){if(kp[a][2]<cm||kp[b][2]<cm)continue;
@@ -338,11 +341,36 @@ function drawPath(){
 }
 const ro=new ResizeObserver(drawPath);ro.observe($('path'));
 
+// 暗い所を明るく: 暗い部分ほど持ち上げるガンマ補正（黒い床の上の黒い靴などを見分けやすくする）
+const pre=document.createElement('canvas'),pctx=pre.getContext('2d',{willReadFrequently:true});
+const LUT=new Uint8ClampedArray(256);for(let i=0;i<256;i++)LUT[i]=255*Math.pow(i/255,0.55);
+function brighten(v,w,h){
+  if(pre.width!==w||pre.height!==h){pre.width=w;pre.height=h;}
+  pctx.drawImage(v,0,0,w,h);const im=pctx.getImageData(0,0,w,h),d=im.data;
+  for(let i=0;i<d.length;i+=4){d[i]=LUT[d[i]];d[i+1]=LUT[d[i+1]];d[i+2]=LUT[d[i+2]];}
+  pctx.putImageData(im,0,0);return pre;
+}
+
+// カメラの自動露出と明るさ補正（ブラウザとカメラが対応しているときだけ）
+async function setupExposure(){
+  const tr=stream?.getVideoTracks()[0];$('expBox').hidden=true;if(!tr?.getCapabilities)return;
+  const cap=tr.getCapabilities(),adv={};
+  if(cap.exposureMode?.includes('continuous'))adv.exposureMode='continuous';
+  try{if(Object.keys(adv).length)await tr.applyConstraints({advanced:[adv]});}catch(e){console.warn(e);}
+  const ec=cap.exposureCompensation;
+  if(ec&&ec.max>ec.min){const el=$('exp');el.min=ec.min;el.max=ec.max;el.step=ec.step||0.1;
+    el.value=tr.getSettings().exposureCompensation??(ec.min+ec.max)/2;$('expBox').hidden=false;
+    el.oninput=()=>tr.applyConstraints({advanced:[{exposureCompensation:+el.value}]}).catch(e=>console.warn(e));}
+}
+
 async function loop(){
   if(!running)return;
   if(video.readyState>=2&&pose){
     let ts=performance.now();if(ts<=lastTs)ts=lastTs+1;lastTs=ts;
-    let kp=null;try{kp=await pose.detect(video,ts);}catch(e){console.error(e);}
+    let src=video,W=video.videoWidth,H=video.videoHeight,r=1;
+    if($('enhance').checked){r=Math.min(1,960/Math.max(W,H));src=brighten(video,Math.round(W*r),Math.round(H*r));W=src.width;H=src.height;}
+    let kp=null;try{kp=await pose.detect(src,ts,W,H);}catch(e){console.error(e);}
+    if(kp&&r!==1)kp=kp.map(k=>[k[0]/r,k[1]/r,k[2]]);
     const s=det.update(kp,ts/1000);draw(kp);show(s);
     frames++;if(ts-fpsT>1000){fps=+(frames*1000/(ts-fpsT)).toFixed(1);frames=0;fpsT=ts;$('fps').textContent=`${fps.toFixed(0)} fps ・ ${pose.name}`;}
   }
